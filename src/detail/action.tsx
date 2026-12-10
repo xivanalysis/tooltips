@@ -50,7 +50,9 @@ class ActionData extends BaseData {
 	@column('PrimaryCostType') costType!: CostType
 	@column('PrimaryCostValue') cost!: number
 
-	@column('ClassJob.Abbreviation') learntBy!: string
+	/** Row ID of the ClassJob; 0 (adventurer) or -1 when no single job learns the action. */
+	@column('ClassJob@as(raw)') learntById!: number
+	@column('ClassJob.Abbreviation') learntBy?: string
 	@column('ClassJobLevel') learntAt!: number
 	@column('ClassJobCategory.Name') affinity!: string
 }
@@ -97,9 +99,21 @@ const getHeaderMeta = (data: ActionData, strings: ActionAddonStrings) => [
 ]
 
 const getMeta = (data: ActionData, strings: ActionAddonStrings) => [
-	{name: strings.acquired, value: `${data.learntBy} Lv. ${data.learntAt}`},
+	{name: strings.acquired, value: formatAcquired(data)},
 	{name: strings.affinity, value: data.affinity},
 ]
+
+function formatAcquired(data: ActionData) {
+	const level = `Lv. ${data.learntAt}`
+
+	// Actions with no single learning job (role actions, actions that replace
+	// another) point at adventurer or nothing: the affinity line names the jobs.
+	if (data.learntById <= 0) {
+		return level
+	}
+
+	return data.learntBy ? `${data.learntBy} ${level}` : level
+}
 
 function getHeroMeta(data: ActionData, strings: ActionAddonStrings) {
 	const stats: MetaItem[] = [
