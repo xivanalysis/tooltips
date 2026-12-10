@@ -12,10 +12,36 @@ import {
 	GetCachedData,
 	RequestGameData,
 } from './context'
-import {BoilmasterSheetResponse, Data} from './data'
+import {BoilmasterRow, BoilmasterSheetResponse, Data} from './data'
 import {useAsyncDebounce} from './debounce'
 
 const DEFAULT_DEBOUNCE_DELAY = 50
+
+class SheetRequestError extends Error {
+	constructor(readonly status: number, url: string) {
+		super(`HTTP ${status} from ${url}`)
+		this.name = 'SheetRequestError'
+	}
+}
+
+/**
+ * Fetch rows from a sheet endpoint.
+ *
+ * Resolves `undefined` on a 404, which is how the API reports that one of the
+ * requested rows does not exist - common when the API serves a game edition
+ * that lags behind the one the IDs came from. Any other failure throws.
+ */
+async function fetchRows(url: string): Promise<BoilmasterRow[] | undefined> {
+	const response = await fetch(url)
+	if (response.status === 404) {
+		return undefined
+	}
+	if (!response.ok) {
+		throw new SheetRequestError(response.status, url)
+	}
+	const body = (await response.json()) as Partial<BoilmasterSheetResponse>
+	return Array.isArray(body.rows) ? body.rows : undefined
+}
 
 type ROUnk = readonly unknown[]
 
@@ -51,6 +77,8 @@ function getWithDefault<M extends Map<unknown, unknown>>(
 type CacheValue<T extends Data> =
 	| {status: 'pending'; promise: Promise<void>}
 	| {status: 'fulfilled'; data: T}
+	/** The API has no such row. Cached so it is not requested again. */
+	| {status: 'missing'}
 
 export interface ProviderProps {
 	// TODO: Maybe allow overriding the entire fetch process so someone could use e.g. kobold?
@@ -128,12 +156,17 @@ export function Provider({
 				.map(([, options]) => options.column)
 				.join(',')
 
-			const idsStr = [...ids.values()].join(',')
-			const promise = fetch(
-				`${baseUrl}/sheet/${sheet}?rows=${idsStr}&limit=${ids.size}&fields=${fields}&transient=${transient}&language=${language}`,
-			)
-				.then(resp => resp.json())
-				.then(({rows}: BoilmasterSheetResponse) => {
+			const sheetUrl = (rowIds: number[]) =>
+				`${baseUrl}/sheet/${sheet}?rows=${rowIds.join(',')}&limit=${
+					rowIds.length
+				}&fields=${fields}&transient=${transient}&language=${language}`
+
+			// A 404 for a batch means at least one row is missing, and says nothing
+			// about which. Split the batch in half until the missing rows are isolated,
+			// so one unknown ID costs a handful of requests rather than the batch.
+			const load = async (rowIds: number[]): Promise<void> => {
+				const rows = await fetchRows(sheetUrl(rowIds))
+				if (rows != null) {
 					// TODO: Handle pagination?
 					// Save the fetched data into the data cache
 					for (const row of rows) {
@@ -141,7 +174,37 @@ export function Provider({
 						data.hydrate(row, {baseUrl})
 						cache.set(row.row_id, {status: 'fulfilled', data})
 					}
-				})
+					return
+				}
+				if (rowIds.length > 1) {
+					const middle = Math.ceil(rowIds.length / 2)
+					await Promise.all([
+						load(rowIds.slice(0, middle)),
+						load(rowIds.slice(middle)),
+					])
+				}
+			}
+
+			const idList = [...ids.values()]
+			const promise = load(idList).then(
+				() => {
+					// Whatever is still unresolved does not exist in the API.
+					for (const id of idList) {
+						if (cache.get(id)?.status !== 'fulfilled') {
+							cache.set(id, {status: 'missing'})
+						}
+					}
+				},
+				() => {
+					// Network or server failure: forget the pending entries so a later
+					// render can try again, and resolve so no consumer sees a rejection.
+					for (const id of idList) {
+						if (cache.get(id)?.status === 'pending') {
+							cache.delete(id)
+						}
+					}
+				},
+			)
 			promises.push(promise)
 			ids.forEach(id => cache.set(id, {status: 'pending', promise}))
 		}
@@ -182,6 +245,9 @@ export function Provider({
 			const value = getCacheValue(request)
 			if (value?.status === 'fulfilled') {
 				return value.data
+			}
+			if (value?.status === 'missing') {
+				return undefined
 			}
 			if (value?.status === 'pending') {
 				await value.promise

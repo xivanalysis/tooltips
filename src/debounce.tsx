@@ -36,8 +36,11 @@ export function useAsyncDebounce(
 			const currentResolution = resolution.current
 			resolution.current = undefined
 
-			// Run the user function, then unblock the resolution on completion
-			fn().then(() => currentResolution?.resolve())
+			// Run the user function, then unblock the resolution on completion.
+			// A failure must unblock waiters too, or they would wait forever.
+			fn()
+				.catch(() => undefined)
+				.then(() => currentResolution?.resolve())
 		}, delay)
 
 		return resolution.current.promise
